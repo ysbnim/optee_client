@@ -722,6 +722,7 @@ TEEC_Result TEEC_InvokeCommand(TEEC_Session *session, uint32_t cmd_id,
 	if (operation) {
 		teec_mutex_lock(&teec_mutex);
 		operation->imp.session = session;
+		operation->started = 1;
 		teec_mutex_unlock(&teec_mutex);
 	}
 
@@ -744,6 +745,11 @@ TEEC_Result TEEC_InvokeCommand(TEEC_Session *session, uint32_t cmd_id,
 	teec_post_process_operation(operation, params, shm);
 
 out_free_temp_refs:
+	if (operation) {
+		teec_mutex_lock(&teec_mutex);
+		operation->started = 0;
+		teec_mutex_unlock(&teec_mutex);
+	}
 	teec_free_temp_refs(operation, shm);
 out:
 	if (error_origin)
@@ -755,23 +761,28 @@ void TEEC_RequestCancellation(TEEC_Operation *operation)
 {
 	TEEC_Session *session = NULL;
 	struct tee_ioctl_cancel_arg arg;
+	int rc = 0;
 
 	memset(&arg, 0, sizeof(arg));
 
 	if (!operation)
 		return;
 
+	/* Keep the invocation from returning while using its session. */
 	teec_mutex_lock(&teec_mutex);
-	session = operation->imp.session;
-	teec_mutex_unlock(&teec_mutex);
-
-	if (!session)
+	if (operation->started)
+		session = operation->imp.session;
+	if (!session) {
+		teec_mutex_unlock(&teec_mutex);
 		return;
+	}
 
 	arg.session = session->imp.session_id;
 	arg.cancel_id = 0;
+	rc = ioctl(session->imp.ctx->imp.fd, TEE_IOC_CANCEL, &arg);
+	teec_mutex_unlock(&teec_mutex);
 
-	if (ioctl(session->imp.ctx->imp.fd, TEE_IOC_CANCEL, &arg))
+	if (rc)
 		EMSG("TEE_IOC_CANCEL: %s", strerror(errno));
 }
 

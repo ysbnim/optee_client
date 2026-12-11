@@ -13,6 +13,9 @@
 CK_RV serialize_ck_attributes(struct serializer *obj,
 			      CK_ATTRIBUTE_PTR attributes, CK_ULONG count);
 
+CK_RV serialize_ck_attribute_query(struct serializer *obj,
+				   CK_ATTRIBUTE_PTR attributes, CK_ULONG count);
+
 /* Convert PKCS11 TA attributes back to CK_ATTRIBUTE array */
 CK_RV deserialize_ck_attributes(uint8_t *in,
 				CK_ATTRIBUTE_PTR attributes, CK_ULONG count);

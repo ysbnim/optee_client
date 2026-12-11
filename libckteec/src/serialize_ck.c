@@ -84,6 +84,9 @@ static CK_RV serialize_indirect_attribute(struct serializer *obj,
 		return CKR_NO_EVENT;
 	}
 
+	if (count && !attr)
+		return CKR_ATTRIBUTE_VALUE_INVALID;
+
 	/* Create a serialized object for the content */
 	rv = serialize_ck_attributes(&obj2, attr, count);
 	if (rv)
@@ -112,25 +115,10 @@ out:
 	return rv;
 }
 
-static CK_RV deserialize_indirect_attribute(struct pkcs11_attribute_head *obj,
-					    CK_ATTRIBUTE_PTR attribute)
+static bool ck_attr_is_indirect(CK_ATTRIBUTE_TYPE type)
 {
-	CK_ULONG count = 0;
-	CK_ATTRIBUTE_PTR attr = NULL;
-
-	switch (attribute->type) {
-	/* These are serialized each separately */
-	case CKA_DERIVE_TEMPLATE:
-	case CKA_WRAP_TEMPLATE:
-	case CKA_UNWRAP_TEMPLATE:
-		count = attribute->ulValueLen / sizeof(CK_ATTRIBUTE);
-		attr = (CK_ATTRIBUTE_PTR)attribute->pValue;
-		break;
-	default:
-		return CKR_GENERAL_ERROR;
-	}
-
-	return deserialize_ck_attributes(obj->data, attr, count);
+	return type == CKA_DERIVE_TEMPLATE || type == CKA_WRAP_TEMPLATE ||
+	       type == CKA_UNWRAP_TEMPLATE;
 }
 
 static int ck_attr_is_ulong(CK_ATTRIBUTE_TYPE attribute_id)
@@ -152,7 +140,8 @@ static int ck_attr_is_ulong(CK_ATTRIBUTE_TYPE attribute_id)
 	}
 }
 
-static CK_RV serialize_ck_attribute(struct serializer *obj, CK_ATTRIBUTE *attr)
+static CK_RV serialize_ck_attribute(struct serializer *obj, CK_ATTRIBUTE *attr,
+				    bool query)
 {
 	CK_MECHANISM_TYPE *type = NULL;
 	uint32_t pkcs11_size = 0;
@@ -170,21 +159,31 @@ static CK_RV serialize_ck_attribute(struct serializer *obj, CK_ATTRIBUTE *attr)
 	case CKA_DERIVE_TEMPLATE:
 	case CKA_WRAP_TEMPLATE:
 	case CKA_UNWRAP_TEMPLATE:
-		return serialize_indirect_attribute(obj, attr);
+		/* The TA rejects indirect attribute queries. */
+		if (!query)
+			return serialize_indirect_attribute(obj, attr);
+		break;
 	case CKA_ALLOWED_MECHANISMS:
+		if (query && !attr->pValue)
+			break;
+
 		n = attr->ulValueLen / sizeof(CK_ULONG);
 		if (n > UINT32_MAX / sizeof(uint32_t))
 			return CKR_ARGUMENTS_BAD;
+		if (n && !attr->pValue)
+			return CKR_ATTRIBUTE_VALUE_INVALID;
+
 		pkcs11_size = n * sizeof(uint32_t);
-		mech_buf = malloc(pkcs11_size);
+		mech_buf = query ? calloc(n, sizeof(*mech_buf)) :
+				   malloc(pkcs11_size);
 		if (!mech_buf)
 			return CKR_HOST_MEMORY;
 
 		type = attr->pValue;
-		for (m = 0; m < n; m++) {
+		for (m = 0; !query && m < n; m++) {
 			mech_buf[m] = type[m];
 			if (mech_buf[m] == PKCS11_UNDEFINED_ID) {
-				rv = CKR_MECHANISM_INVALID;
+				rv = CKR_ATTRIBUTE_VALUE_INVALID;
 				goto out;
 			}
 		}
@@ -231,8 +230,9 @@ out:
 }
 
 /* CK attribute reference arguments are list of attribute item */
-CK_RV serialize_ck_attributes(struct serializer *obj,
-			      CK_ATTRIBUTE_PTR attributes, CK_ULONG count)
+static CK_RV serialize_attributes(struct serializer *obj,
+				  CK_ATTRIBUTE_PTR attributes, CK_ULONG count,
+				  bool query)
 {
 	CK_ULONG n = 0;
 	CK_RV rv = CKR_OK;
@@ -242,7 +242,7 @@ CK_RV serialize_ck_attributes(struct serializer *obj,
 		return rv;
 
 	for (n = 0; n < count; n++) {
-		rv = serialize_ck_attribute(obj, attributes + n);
+		rv = serialize_ck_attribute(obj, attributes + n, query);
 		if (rv)
 			break;
 	}
@@ -253,6 +253,18 @@ CK_RV serialize_ck_attributes(struct serializer *obj,
 		finalize_serial_object(obj);
 
 	return rv;
+}
+
+CK_RV serialize_ck_attributes(struct serializer *obj,
+			      CK_ATTRIBUTE_PTR attributes, CK_ULONG count)
+{
+	return serialize_attributes(obj, attributes, count, false);
+}
+
+CK_RV serialize_ck_attribute_query(struct serializer *obj,
+				   CK_ATTRIBUTE_PTR attributes, CK_ULONG count)
+{
+	return serialize_attributes(obj, attributes, count, true);
 }
 
 static CK_RV deserialize_mecha_list(CK_MECHANISM_TYPE *dst, void *src,
@@ -280,7 +292,8 @@ static CK_RV deserialize_ck_attribute(struct pkcs11_attribute_head *in,
 
 	out->type = in->id;
 
-	if (in->size == PKCS11_CK_UNAVAILABLE_INFORMATION) {
+	if (in->size == PKCS11_CK_UNAVAILABLE_INFORMATION ||
+	    ck_attr_is_indirect(out->type)) {
 		out->ulValueLen = CK_UNAVAILABLE_INFORMATION;
 		return CKR_OK;
 	}
@@ -330,11 +343,6 @@ static CK_RV deserialize_ck_attribute(struct pkcs11_attribute_head *in,
 	}
 
 	switch (out->type) {
-	case CKA_DERIVE_TEMPLATE:
-	case CKA_WRAP_TEMPLATE:
-	case CKA_UNWRAP_TEMPLATE:
-		rv = deserialize_indirect_attribute(in, out->pValue);
-		break;
 	case CKA_ALLOWED_MECHANISMS:
 		rv = deserialize_mecha_list(out->pValue, data,
 					    in->size / sizeof(uint32_t));
@@ -376,7 +384,7 @@ CK_RV deserialize_ck_attributes(uint8_t *in, CK_ATTRIBUTE_PTR attributes,
 		len = sizeof(cli_head);
 
 		/* Advance by size provisioned in input serialized buffer */
-		if (cur_attr->pValue) {
+		if (cur_attr->pValue && !ck_attr_is_indirect(cur_attr->type)) {
 			if (ck_attr_is_ulong(cur_attr->type))
 				len += sizeof(uint32_t);
 			else if (cur_attr->type == CKA_ALLOWED_MECHANISMS)
